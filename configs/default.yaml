@@ -1,0 +1,70 @@
+# ============================================================
+#  ThinkLess: Default Configuration
+# ============================================================
+
+# --- Model ---
+model:
+  name: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+  torch_dtype: "bfloat16"
+  attn_implementation: "flash_attention_2"  # fall back to "eager" if not available
+
+# --- LoRA ---
+lora:
+  r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  task_type: "CAUSAL_LM"
+
+# --- Data Generation (Stage 1a) ---
+generation:
+  datasets: ["gsm8k", "math"]
+  num_samples_per_problem: 16      # K in the paper
+  temperature: 0.7
+  top_p: 0.95
+  max_new_tokens: 2048
+  batch_size: 4                    # adjust for 40GB A100
+  seed: 42
+
+# --- Pair Construction (Stage 1b) ---
+pairs:
+  min_correct_traces: 2            # need at least 2 correct traces for efficiency pairs
+  min_length_ratio: 1.2            # rejected must be at least 1.2x longer than preferred
+  correctness_to_efficiency_ratio: 0.5  # rho: fraction of correctness pairs
+  max_pairs_per_problem: 3         # cap pairs per problem to balance dataset
+
+# --- DPO Training (Stage 2) ---
+training:
+  num_epochs: 3
+  per_device_batch_size: 4
+  gradient_accumulation_steps: 4   # effective batch size = 16
+  learning_rate: 5.0e-6
+  warmup_ratio: 0.1
+  max_length: 1536
+  max_prompt_length: 512
+  beta: 0.1                        # DPO temperature
+  alpha: 1.0                       # length aware margin scaling factor
+  margin_type: "linear"            # "linear", "log", or "none"
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  gradient_checkpointing: true
+  bf16: true
+  seed: 42
+  output_dir: "./outputs/thinkless"
+  logging_steps: 10
+  save_steps: 500
+  eval_steps: 250
+
+# --- Evaluation (Stage 3) ---
+evaluation:
+  datasets: ["gsm8k", "math"]
+  temperature: 0.0                 # greedy for evaluation
+  max_new_tokens: 2048
+  batch_size: 8
+  num_samples: 1                   # pass@1
+
+# --- Wandb ---
+wandb:
+  project: "thinkless"
+  entity: null                     # set to your wandb username
+  run_name: null                   # auto generated if null

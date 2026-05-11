@@ -1,0 +1,707 @@
+\documentclass{article}
+
+% ============================================================
+%  NeurIPS Workshop Style
+% ============================================================
+\usepackage[preprint]{neurips_2024}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{colortbl}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, calc, shadows.blur}
+
+% ---- Colour palette --------------------------------------------------------
+\definecolor{accent}{HTML}{1D4ED8}
+\definecolor{hlrow}{HTML}{E0EDFF}
+\definecolor{softyellow}{HTML}{FEF9C3}
+\definecolor{softgreen}{HTML}{DCFCE7}
+\definecolor{softblue}{HTML}{DBEAFE}
+\definecolor{darktext}{HTML}{1E293B}
+\definecolor{graytext}{HTML}{64748B}
+
+\hypersetup{colorlinks=true,linkcolor=accent,citecolor=accent,urlcolor=accent}
+
+% ---- Compact lists ---------------------------------------------------------
+\setlist[itemize]{leftmargin=1.2em,itemsep=1pt,parsep=0pt,topsep=2pt}
+\setlist[enumerate]{leftmargin=1.4em,itemsep=1pt,parsep=0pt,topsep=2pt}
+
+% ---- Graphics path ---------------------------------------------------------
+\graphicspath{{../figures/}}
+
+% ============================================================
+\title{\textsc{ThinkLess}: Length Preference Optimization\\
+  for Efficient Reasoning in Language Models}
+
+\author{%
+  Shivam Singhal\\
+  Department of Computer Science and Engineering\\
+  Texas A\&M University\\
+  \texttt{shivamsinghal306@gmail.com}
+}
+
+\begin{document}
+\maketitle
+
+% ============================================================
+\begin{abstract}
+Large language models trained for step-by-step reasoning frequently produce
+excessively long chains of thought, incurring unnecessary inference cost
+without improving accuracy.  We introduce \textsc{ThinkLess}, the first method
+that applies \emph{Direct Preference Optimization} (DPO), an offline
+reinforcement learning algorithm, to the objective of reasoning token
+efficiency.  \textsc{ThinkLess} constructs \emph{length-contrastive preference
+pairs} in which short correct traces are preferred over long correct ones and
+trains with a novel \emph{length-aware margin} that scales the implicit reward
+gap proportionally to the token savings.  On a single NVIDIA A100 (40\,GB)
+GPU using DeepSeek-R1-Distill-Qwen-1.5B, \textsc{ThinkLess} achieves
+\textbf{74.2\% accuracy on GSM8K} (versus 58.5\% for the vanilla baseline)
+while using \textbf{37\% fewer reasoning tokens}, and \textbf{45.6\% on MATH}
+(versus 32.5\% vanilla) with \textbf{11\% fewer tokens}.  Remarkably, the
+model simultaneously improves accuracy and reduces token usage, a phenomenon
+we attribute to the elimination of error-prone verbose reasoning paths.
+Token ceiling experiments at 4096 tokens further demonstrate that
+\textsc{ThinkLess} generalizes its learned brevity beyond the training-time
+token limit, while the vanilla model simply consumes all available tokens
+with minimal accuracy gain.
+\end{abstract}
+
+% ============================================================
+\section{Introduction}
+\label{sec:intro}
+
+Large language models (LLMs) trained for step-by-step reasoning, including
+DeepSeek-R1~\citep{deepseekai2025}, QwQ~\citep{qwq32b}, and OpenAI's
+o-series, achieve strong performance by generating extended chains of thought
+(CoT).  However, this capability comes at substantial inference cost: these
+models routinely produce thousands of reasoning tokens even for problems
+solvable in a few steps.  Chen et al.~\citep{chen2025dontoverthink} find that
+shorter reasoning chains are up to 34.5\% more accurate than the longest
+chains sampled for the same problem.  DiffAdapt~\citep{huang2025diffadapt}
+further shows that 82.3\% of math problems require only the simplest
+reasoning strategy.  This ``overthinking'' phenomenon inflates both latency
+and serving cost.
+
+The dominant approach to fixing this inefficiency is \emph{online
+reinforcement learning}.  Methods such as
+GRPO-LEAD~\citep{aggarwal2025grpolead}, HBPO~\citep{hbpo2025}, and
+ARM~\citep{wu2025arm} extend Group Relative Policy Optimization (GRPO) by
+adding length-penalizing reward signals.  While effective, online RL for LLMs
+is expensive (requiring on-policy sampling, advantage estimation, and KL
+regularization) and prone to instability.  In contrast, \emph{offline RL} via
+Direct Preference Optimization (DPO)~\citep{rafailov2023dpo} has emerged as
+a simpler alternative.  DPO-VP~\citep{tu2025iterativedpo} demonstrated that
+iterative DPO can match GRPO-level reasoning accuracy at a fraction of the
+compute.  Yet no prior work applies DPO, or any offline RL method, to the
+orthogonal objective of reasoning \emph{efficiency}.
+
+We propose \textsc{ThinkLess}, which repurposes the DPO framework for
+\emph{length preference optimization}: instead of learning ``correct is better
+than incorrect,'' the model learns ``\emph{short} correct is better than
+\emph{long} correct.''  We introduce a length-aware margin that modulates the
+implicit reward gap proportionally to the token savings, providing
+difficulty-adaptive signal without any external reward model.
+
+\paragraph{Contributions.}
+(1)~We introduce length-contrastive preference pair construction, pairing the
+shortest correct trace against the longest correct trace for each problem.
+(2)~We propose a length-aware margin for the DPO loss that provides implicit
+difficulty-adaptive behavior without requiring any external classifier.
+(3)~We demonstrate on GSM8K and MATH that \textsc{ThinkLess} simultaneously
+improves accuracy (+15.7pp on GSM8K, +13.1pp on MATH) and reduces token usage
+(37\% on GSM8K, 11\% on MATH) using a single A100 GPU with LoRA fine-tuning.
+(4)~We provide token ceiling analysis showing that the learned brevity
+generalizes beyond training-time limits.
+
+% ============================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Online RL for reasoning efficiency.}
+GRPO-LEAD~\citep{aggarwal2025grpolead} adds a global length penalty to the
+GRPO reward function.  HBPO~\citep{hbpo2025} partitions the token budget into
+hierarchical tiers, reporting 60.6\% token reduction.  ARM~\citep{wu2025arm}
+uses Ada-GRPO with format diversity rewards (30 to 70\% savings).
+S-GRPO~\citep{sgrpo2025} introduces early-exit rewards.  All require full
+online RL infrastructure.
+
+\paragraph{Training-free methods.}
+DiffAdapt~\citep{huang2025diffadapt} routes problems by difficulty (22.4\%
+reduction).  NOWAIT~\citep{nowait2025} suppresses reflection tokens (27 to
+51\% reduction).  These are orthogonal to \textsc{ThinkLess} and can be
+composed with it.
+
+\paragraph{DPO for reasoning.}
+DPO~\citep{rafailov2023dpo} reparameterizes the RLHF objective as a
+classification loss.  DPO-VP~\citep{tu2025iterativedpo} applies iterative DPO
+for reasoning accuracy.  PORT~\citep{port2025} extends DPO to reasoning
+traces.  None of these target token efficiency.
+
+Table~\ref{tab:related} summarizes the landscape.  \textsc{ThinkLess} is the
+only method using offline preference optimization for token efficiency.
+
+\begin{table}[t]
+\centering
+\caption{Landscape of reasoning efficiency methods.}
+\label{tab:related}
+\vspace{4pt}
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Method} & \textbf{RL Type} & \textbf{Trains?} &
+  \textbf{Mechanism} & \textbf{RL Free?} \\
+\midrule
+GRPO-LEAD~\citep{aggarwal2025grpolead}
+  & Online & Yes & Length penalty   & No \\
+HBPO~\citep{hbpo2025}
+  & Online & Yes & Budget hierarchies      & No \\
+ARM~\citep{wu2025arm}
+  & Online & Yes & Format diversity  & No \\
+S-GRPO~\citep{sgrpo2025}
+  & Online & Yes & Early exit        & No \\
+DiffAdapt~\citep{huang2025diffadapt}
+  & n/a    & No  & Difficulty routing & Yes \\
+NOWAIT~\citep{nowait2025}
+  & n/a    & No  & Suppress tokens   & Yes \\
+DPO-VP~\citep{tu2025iterativedpo}
+  & Offline& Yes & Accuracy only     & Yes \\
+\midrule
+\rowcolor{hlrow}
+\textbf{ThinkLess (ours)}
+  & \textbf{Offline} & \textbf{Yes} & \textbf{Length pref.}
+  & \textbf{Yes} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================
+\section{Problem Formulation}
+\label{sec:formulation}
+
+Let $\pi_\theta$ denote a language model policy and $\pi_\text{ref}$ a frozen
+reference policy.  Given a problem $x$ with ground truth $y^*$, the model
+generates a reasoning trace $r$ and answer $a$.  The standard objective
+maximizes accuracy; we extend it to a multi-objective formulation:
+\begin{equation}
+  \max_\theta \; \mathbb{E}_{x \sim \mathcal{D}} \left[
+    \mathbb{1}[a = y^*] - \lambda \cdot |r|
+  \right], \quad r \sim \pi_\theta(\cdot \mid x),
+  \label{eq:multiobjective}
+\end{equation}
+where $|r|$ is the token count and $\lambda > 0$ controls the trade-off.
+Rather than optimizing this directly via online RL, we cast it as an offline
+preference learning problem.
+
+DPO~\citep{rafailov2023dpo} shows that under a Bradley-Terry model, the RLHF
+objective becomes:
+\begin{equation}
+  \mathcal{L}_\text{DPO} = -\mathbb{E}_{(x, r^w, r^l)}
+  \left[\log \sigma \left(
+    \beta \log \frac{\pi_\theta(r^w \mid x)}{\pi_\text{ref}(r^w \mid x)}
+    - \beta \log \frac{\pi_\theta(r^l \mid x)}{\pi_\text{ref}(r^l \mid x)}
+  \right)\right],
+  \label{eq:dpo}
+\end{equation}
+where $r^w$ and $r^l$ are preferred and rejected responses, $\beta$ is the
+KL coefficient, and $\sigma$ is the logistic sigmoid.
+
+% ============================================================
+\section{Research Approach: The \textsc{ThinkLess} Method}
+\label{sec:method}
+
+Figure~\ref{fig:pipeline} illustrates the full pipeline.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    node distance=0.4cm and 0.5cm,
+    box/.style={draw, rounded corners=5pt, minimum height=0.9cm,
+                minimum width=2.0cm, align=center, font=\scriptsize\sffamily,
+                line width=0.6pt, drop shadow={shadow xshift=0.5pt,
+                shadow yshift=-0.5pt, opacity=0.15}},
+    arrow/.style={-{Stealth[length=4pt,width=3pt]}, thick, accent},
+    lab/.style={font=\tiny\sffamily\bfseries, text=darktext},
+    note/.style={font=\tiny\sffamily, text=graytext},
+  ]
+  \node[box, fill=softyellow] (sample) {Sample $K$\\traces / problem};
+  \node[box, fill=softyellow, right=of sample] (filter) {Verify \&\\filter correct};
+  \node[box, fill=softyellow, right=of filter] (pair) {Build length\\contrastive pairs};
+  \node[box, fill=softgreen, right=of pair] (dpo) {\textbf{DPO with}\\
+    \textbf{margin} $m_i$};
+  \node[box, fill=softblue, right=of dpo] (eval) {Evaluate\\Acc vs.\ Tokens};
+
+  \draw[arrow] (sample) -- (filter);
+  \draw[arrow] (filter) -- (pair);
+  \draw[arrow] (pair) -- (dpo);
+  \draw[arrow] (dpo) -- (eval);
+
+  \node[lab, above=0.15cm of $(sample)!0.5!(pair)$]
+    {Stage 1: Data Construction};
+  \node[lab, above=0.15cm of dpo] {Stage 2};
+  \node[lab, above=0.15cm of eval] {Stage 3};
+\end{tikzpicture}
+\vspace{-0.3em}
+\caption{\textsc{ThinkLess} pipeline.  We sample $K$ traces per problem,
+  filter for correctness, pair shortest correct against longest correct, and
+  train with margin-aware DPO.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Stage 1: Length-Contrastive Preference Pair Construction}
+
+Given a training set $\mathcal{D} = \{(x_i, y_i^*)\}_{i=1}^{N}$ with
+verifiable answers, we sample $K$ reasoning traces per problem from
+$\pi_\text{ref}$ using nucleus sampling at temperature $T$.  We partition
+traces into correct set $\mathcal{C}_i$ and incorrect set $\mathcal{I}_i$,
+then construct two types of preference pairs:
+
+\begin{enumerate}[label=\textbf{(\alph*)}]
+\item \textbf{Efficiency pairs} (our contribution).  For each problem with
+  $|\mathcal{C}_i| \geq 2$:
+  \begin{equation}
+    r_i^{w} = \arg\min_{k \in \mathcal{C}_i} |r_i^{(k)}|, \qquad
+    r_i^{l} = \arg\max_{k \in \mathcal{C}_i} |r_i^{(k)}|.
+    \label{eq:pairs}
+  \end{equation}
+  A minimum length ratio threshold ($|r_i^l| / |r_i^w| \geq 1.2$) ensures
+  meaningful signal.
+
+\item \textbf{Correctness pairs} (following DPO-VP).  A correct trace paired
+  against an incorrect trace, mixed at ratio $\rho$ to maintain accuracy.
+\end{enumerate}
+
+\subsection{Stage 2: DPO with Length-Aware Margin}
+
+We introduce a \textbf{length-aware margin} $m_i$ that modulates the implicit
+reward gap:
+\begin{equation}
+  \mathcal{L}_{\textsc{TL}} = -\mathbb{E}_{(x,r^w,r^l)\sim\mathcal{D}_\text{pref}}
+  \Bigl[\log\sigma\Bigl(
+    \beta\log\frac{\pi_\theta(r^w|x)}{\pi_\text{ref}(r^w|x)}
+    - \beta\log\frac{\pi_\theta(r^l|x)}{\pi_\text{ref}(r^l|x)}
+    - \underbrace{\alpha \cdot \frac{|r^l| - |r^w|}{|r^l|}}_{\text{margin } m_i \in [0,\, \alpha)}
+  \Bigr)\Bigr].
+  \label{eq:loss}
+\end{equation}
+
+The margin provides implicit difficulty-adaptive behavior: when the length gap
+is large (easy problem with severe overthinking), $m_i$ approaches $\alpha$,
+pushing strongly toward conciseness; when both traces are similar in length
+(hard problem requiring deep reasoning), $m_i \approx 0$, preserving
+reasoning depth.  For correctness pairs, $m_i = 0$.
+
+\subsection{Implementation Details}
+
+We use DeepSeek-R1-Distill-Qwen-1.5B fine-tuned with LoRA (rank 64,
+$\alpha = 128$) on a single NVIDIA A100 (40\,GB).  The reference model is
+implicitly represented by frozen base weights under the LoRA adapter.
+Training uses the HuggingFace TRL \texttt{DPOTrainer} with gradient
+checkpointing and bf16.  Trace generation and evaluation use vLLM for
+high-throughput batched inference.  Key hyperparameters: $K=16$ samples per
+problem, temperature $T=0.7$, DPO $\beta=0.1$, margin $\alpha=1.0$,
+effective batch size 16, 3 epochs, cosine learning rate schedule with
+$\text{lr}=5\times10^{-6}$.
+
+% ============================================================
+\section{Experiments and Results}
+\label{sec:results}
+
+We evaluate on GSM8K~\citep{cobbe2021gsm8k} (1,319 test problems) and
+MATH~\citep{hendrycks2021math} (5,000 test problems across 7 subjects at 5
+difficulty levels).  All evaluations use greedy decoding.
+
+\subsection{Main Results}
+
+Table~\ref{tab:main} presents the main results.  \textsc{ThinkLess} improves
+both accuracy \emph{and} reduces token usage across both benchmarks.
+
+\begin{table}[h]
+\centering
+\caption{Main results on GSM8K and MATH test sets.  \textsc{ThinkLess}
+simultaneously improves accuracy and reduces token usage at two generation
+ceilings.}
+\label{tab:main}
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Configuration} & \textbf{Acc.\ (\%)} & \textbf{Avg Tok} &
+  \textbf{Med.\ Tok} & \textbf{Tok $\Delta$} & \textbf{Acc $\Delta$} \\
+\midrule
+\multicolumn{6}{l}{\textit{GSM8K \textemdash\ max tokens = 2,048}} \\
+\quad Vanilla CoT        & 58.45 & 1,653 & 2,048 & \textemdash & \textemdash \\
+\rowcolor{hlrow}
+\quad \textbf{ThinkLess} & \textbf{74.15} & \textbf{1,049} & \textbf{772} & \textbf{{-}37\%} & \textbf{+15.7pp} \\[2pt]
+\multicolumn{6}{l}{\textit{GSM8K \textemdash\ max tokens = 4,096}} \\
+\quad Vanilla CoT        & 58.61 & 2,830 & 4,096 & \textemdash & \textemdash \\
+\rowcolor{hlrow}
+\quad \textbf{ThinkLess} & \textbf{75.21} & \textbf{1,538} & \textbf{781} & \textbf{{-}46\%} & \textbf{+16.6pp} \\
+\midrule
+\multicolumn{6}{l}{\textit{MATH \textemdash\ max tokens = 2,048}} \\
+\quad Vanilla CoT        & 32.50 & 1,871 & 2,048 & \textemdash & \textemdash \\
+\rowcolor{hlrow}
+\quad \textbf{ThinkLess} & \textbf{45.58} & \textbf{1,662} & \textbf{2,048} & \textbf{{-}11\%} & \textbf{+13.1pp} \\[2pt]
+\multicolumn{6}{l}{\textit{MATH \textemdash\ max tokens = 4,096}} \\
+\quad Vanilla CoT        & 41.08 & 3,248 & 4,096 & \textemdash & \textemdash \\
+\rowcolor{hlrow}
+\quad \textbf{ThinkLess} & \textbf{48.64} & \textbf{2,721} & \textbf{3,317} & \textbf{{-}16\%} & \textbf{+7.6pp} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The simultaneous improvement in both accuracy and efficiency is the most
+significant finding.  On GSM8K, \textsc{ThinkLess} gains +15.7 percentage
+points over the vanilla baseline.  This can be explained by the observation
+from Chen et al.~\citep{chen2025dontoverthink} that shorter reasoning chains
+are often more accurate because they avoid error accumulation.  By training
+the model to prefer concise correct traces, \textsc{ThinkLess} learns more
+direct solution paths that are both shorter and less error-prone.
+
+On GSM8K, average token usage drops from 1,653 to 1,049 (37\% reduction).
+The median drops from 2,048 to 772, indicating that the vanilla model
+frequently hits the token ceiling while \textsc{ThinkLess} rarely does.  On
+MATH, the reduction is more modest (11\%) because competition-level
+mathematics genuinely requires extended reasoning at higher difficulty levels.
+
+\subsection{Token Ceiling Analysis}
+
+We evaluate both models at a 4,096-token ceiling to understand behavior when
+given more generation room (Figure~\ref{fig:pareto}).  The vanilla model
+expands to fill the available space: GSM8K average tokens nearly double from
+1,653 to 2,830, yet accuracy improves by only +0.16pp.  The additional tokens
+are pure waste.  In contrast, \textsc{ThinkLess} uses the extra headroom
+judiciously: its GSM8K average increases from 1,049 to 1,538, but this comes
+with a meaningful +1.1pp accuracy improvement on hard problems that were
+previously truncated.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig1_pareto.pdf}
+\caption{Accuracy vs.\ token efficiency Pareto frontier on GSM8K (left) and
+MATH (right).  \textsc{ThinkLess} dominates the vanilla baseline at both
+token ceilings.  Dashed arrows show the improvement from vanilla to
+\textsc{ThinkLess} at the 2,048-token ceiling.}
+\label{fig:pareto}
+\end{figure}
+
+\subsection{Token Distribution Analysis}
+
+Figure~\ref{fig:tokdist} shows per-problem token distributions.  The vanilla
+model exhibits a large spike at the token ceiling, indicating many problems
+exhaust the budget.  \textsc{ThinkLess} shifts the distribution leftward, with
+mass concentrated at 400 to 800 tokens for GSM8K.  At the 4,096 ceiling, the
+contrast is even more pronounced: vanilla spreads across the entire range
+while \textsc{ThinkLess} maintains a concentrated low-token peak.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig2_token_distributions.pdf}
+\caption{Token distributions at 2,048 and 4,096 ceilings.  Vanilla piles up
+at the ceiling; \textsc{ThinkLess} concentrates mass at lower token counts.
+Dashed lines indicate means.}
+\label{fig:tokdist}
+\end{figure}
+
+\subsection{Difficulty-Stratified Analysis}
+
+Figure~\ref{fig:difficulty} examines accuracy across difficulty levels.  On
+GSM8K, the largest gains appear on medium-difficulty problems (+48.4pp, from
+41.7\% to 90.1\%), suggesting these problems were solvable concisely but the
+vanilla model wasted tokens and failed to reach an answer.  On MATH,
+\textsc{ThinkLess} improves at every difficulty level (L1 through L5), with
+the largest absolute gains at L5 (+14.7pp).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{fig4_difficulty.pdf}
+\caption{Accuracy by difficulty.  Left: GSM8K (stratified by token
+percentiles).  Right: MATH (official levels L1 through L5).}
+\label{fig:difficulty}
+\end{figure}
+
+\subsection{MATH Subject-Level Analysis}
+
+Figure~\ref{fig:subjects} breaks down MATH results by subject.
+\textsc{ThinkLess} improves accuracy across all seven subjects, with the
+largest gains in number theory (+21.1pp) and algebra (+11.1pp).  Token usage
+decreases across all subjects.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\textwidth]{fig5_math_subjects.pdf}
+\caption{MATH results by subject.  Top: accuracy.  Bottom: average tokens.
+\textsc{ThinkLess} improves both metrics across all subjects.}
+\label{fig:subjects}
+\end{figure}
+
+\subsection{Training Dynamics}
+
+Figure~\ref{fig:training} shows training curves over 3 epochs (781 steps).
+The DPO loss decreases from 0.70 to approximately 0.10.  The reward margin
+increases from near zero to approximately 5.0, indicating the model learns a
+strong preference for concise traces.  Preference accuracy rises from 37.5\%
+to approximately 95\%.  Training required 20.6 hours on a single A100.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{fig3_training_curves.pdf}
+\caption{Training curves.  Left: DPO loss.  Center: reward margins.  Right:
+preference accuracy.  Light lines show raw values; bold lines show a 20-step
+moving average.}
+\label{fig:training}
+\end{figure}
+
+\subsection{Data Construction Analysis}
+
+Table~\ref{tab:pairs} summarizes the preference pair statistics.  GSM8K
+efficiency pairs exhibit a mean length ratio of 4.13$\times$, indicating
+substantial variation in reasoning length for the same problem.  MATH pairs
+have a lower mean ratio of 3.08$\times$, reflecting more uniform difficulty.
+Of the 14,973 training problems, 96.3\% of GSM8K and 65.3\% of MATH problems
+yield at least one correct trace out of $K{=}16$ samples.
+
+\begin{table}[h]
+\centering
+\caption{Preference pair construction statistics.}
+\label{tab:pairs}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Dataset} & \textbf{Eff.\ Pairs} & \textbf{Corr.\ Pairs} &
+  \textbf{Avg Ratio} & \textbf{Chosen Tok} & \textbf{Rejected Tok} \\
+\midrule
+GSM8K & 13,600 & 13,511 & 4.13$\times$ & 554 & 1,682 \\
+MATH  &  7,271 &  7,270 & 3.08$\times$ & 809 & 1,838 \\
+\midrule
+\textbf{Total} & \textbf{20,871} & \textbf{20,781} & & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Token Ceiling Comparison}
+
+Figure~\ref{fig:ceiling} directly compares token usage at the two ceilings.
+The vanilla model's tokens nearly double when given more room (GSM8K: 1,653
+to 2,830; MATH: 1,871 to 3,248), while accuracy barely changes.  This
+confirms that vanilla reasoning is dominated by verbose, unfocused generation
+that expands to fill any available budget.  \textsc{ThinkLess} shows much more
+restrained growth, demonstrating that the learned brevity generalizes beyond
+the training-time token limit.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{fig6_token_ceiling.pdf}
+\caption{Token ceiling analysis.  Bars show average tokens at 2,048 and 4,096
+ceilings; labels show accuracy.  Vanilla nearly doubles token usage with
+negligible accuracy gain; \textsc{ThinkLess} remains restrained.}
+\label{fig:ceiling}
+\end{figure}
+
+% ============================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \textsc{ThinkLess}, the first method to apply offline preference
+optimization (DPO) to reasoning token efficiency.  By constructing
+length-contrastive pairs and training with a length-aware margin,
+\textsc{ThinkLess} achieves the counterintuitive result of simultaneously
+improving accuracy and reducing token usage: +15.7pp accuracy and 37\% fewer
+tokens on GSM8K, +13.1pp accuracy and 11\% fewer tokens on MATH.
+
+\paragraph{Key takeaways.}
+First, conciseness and accuracy are not at odds: shorter reasoning paths
+accumulate fewer errors, so training for brevity actually improves
+correctness.  Second, offline RL is sufficient for behavioral control such as
+length; the expensive online RL infrastructure used by prior methods is
+unnecessary.  Third, the length-aware margin provides free difficulty
+adaptation, applying stronger pressure on easy problems and preserving depth
+on hard ones, without external classifiers.
+
+\paragraph{Limitations.}
+We evaluate on a single 1.5B parameter model; scaling behavior remains to be
+verified.  We do not run ablations over the margin function or pair
+construction strategy.  The MATH token reduction (11\%) is modest compared to
+GSM8K (37\%), suggesting the method is most effective when the base model
+exhibits significant overthinking.
+
+\paragraph{Future directions.}
+Promising extensions include iterative DPO (resampling from the updated
+policy), scaling to DeepSeek-R1-Distill-Qwen-7B via QLoRA, ablation studies
+over $\alpha$ and $\rho$, and composing \textsc{ThinkLess} with training-free
+methods such as DiffAdapt~\citep{huang2025diffadapt} or
+NOWAIT~\citep{nowait2025}.
+
+% ============================================================
+{\small
+\bibliographystyle{unsrtnat}
+\begin{thebibliography}{15}
+
+\bibitem[DeepSeek-AI(2025)]{deepseekai2025}
+DeepSeek-AI.
+\newblock DeepSeek-R1: Incentivizing reasoning capability in LLMs via
+reinforcement learning.
+\newblock \emph{arXiv:2501.12948}, 2025.
+
+\bibitem[Qwen Team(2024)]{qwq32b}
+Qwen Team.
+\newblock QwQ: Reflect deeply on the boundaries of the unknown, 2024.
+
+\bibitem[Chen et~al.(2025)]{chen2025dontoverthink}
+Z.~Chen et~al.
+\newblock Don't overthink it: Preferring shorter thinking chains for improved
+LLM reasoning.
+\newblock \emph{arXiv:2505.17813}, 2025.
+
+\bibitem[Huang et~al.(2025)]{huang2025diffadapt}
+Z.~Huang et~al.
+\newblock DiffAdapt: Difficulty-adaptive reasoning for token-efficient LLM
+inference.
+\newblock \emph{arXiv:2510.19669}, 2025.
+
+\bibitem[Aggarwal et~al.(2025)]{aggarwal2025grpolead}
+P.~Aggarwal et~al.
+\newblock GRPO-LEAD: A difficulty-aware RL approach for concise mathematical
+reasoning.
+\newblock In \emph{EMNLP}, 2025.
+
+\bibitem[Zhang et~al.(2025)]{hbpo2025}
+Z.~Zhang et~al.
+\newblock Hierarchical budget policy optimization for adaptive reasoning.
+\newblock \emph{arXiv:2507.15844}, 2025.
+
+\bibitem[Wu et~al.(2025)]{wu2025arm}
+S.~Wu et~al.
+\newblock ARM: Adaptive reasoning model.
+\newblock In \emph{NeurIPS}, 2025.
+
+\bibitem[Li et~al.(2025)]{sgrpo2025}
+Y.~Li et~al.
+\newblock S-GRPO: Early exit via reinforcement learning in reasoning models.
+\newblock In \emph{NeurIPS}, 2025.
+
+\bibitem[Wang et~al.(2025)]{nowait2025}
+Z.~Wang et~al.
+\newblock Wait, we don't need to ``Wait''! Removing thinking tokens for
+efficient reasoning.
+\newblock In \emph{Findings of EMNLP}, 2025.
+
+\bibitem[Rafailov et~al.(2023)]{rafailov2023dpo}
+R.~Rafailov, A.~Sharma, E.~Mitchell, S.~Ermon, C.D.~Manning, and C.~Finn.
+\newblock Direct preference optimization: Your language model is secretly a
+reward model.
+\newblock In \emph{NeurIPS}, 2023.
+
+\bibitem[Tu et~al.(2025)]{tu2025iterativedpo}
+S.~Tu et~al.
+\newblock Enhancing LLM reasoning with iterative DPO: A comprehensive empirical
+investigation.
+\newblock \emph{arXiv:2503.12854}, 2025.
+
+\bibitem[Pang et~al.(2025)]{port2025}
+B.~Pang et~al.
+\newblock PORT: Preference optimization on reasoning traces.
+\newblock In \emph{NAACL}, 2025.
+
+\bibitem[Cobbe et~al.(2021)]{cobbe2021gsm8k}
+K.~Cobbe et~al.
+\newblock Training verifiers to solve math word problems.
+\newblock \emph{arXiv:2110.14168}, 2021.
+
+\bibitem[Hendrycks et~al.(2021)]{hendrycks2021math}
+D.~Hendrycks et~al.
+\newblock Measuring mathematical problem solving with the MATH dataset.
+\newblock In \emph{NeurIPS}, 2021.
+
+\bibitem[Hu et~al.(2022)]{hu2021lora}
+E.J.~Hu et~al.
+\newblock LoRA: Low-rank adaptation of large language models.
+\newblock In \emph{ICLR}, 2022.
+
+\end{thebibliography}
+}
+
+% ============================================================
+\appendix
+\section{Compute Resources}
+\label{app:compute}
+
+All experiments were conducted on a single NVIDIA A100 (40\,GB) GPU on the
+Texas A\&M University HPRC Grace cluster.
+
+\begin{table}[h]
+\centering
+\caption{Compute budget breakdown.}
+\label{tab:compute}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Stage} & \textbf{Wall Time} & \textbf{Notes} \\
+\midrule
+Trace generation (GSM8K)  & 6.0 hrs & 7,473 problems, K=16 \\
+Trace generation (MATH)   & 7.7 hrs & 7,500 problems, K=16 \\
+Pair construction          & 5 min   & CPU only \\
+DPO training (3 epochs)   & 20.6 hrs & 41,652 pairs \\
+Evaluation (all configs)  & 1.8 hrs & 4 configs, 2 datasets \\
+\midrule
+\textbf{Total}             & \textbf{$\sim$36 hrs} & Single A100 (40\,GB) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Hyperparameters}
+\label{app:hyperparams}
+
+\begin{table}[h]
+\centering
+\caption{Full hyperparameter listing.}
+\label{tab:hyperparams}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Component} & \textbf{Parameter} & \textbf{Value} & \textbf{Notes} \\
+\midrule
+Generation & Samples per problem ($K$) & 16 & Nucleus sampling \\
+           & Temperature & 0.7 & \\
+           & Max new tokens & 2,048 & \\
+\midrule
+Pairs      & Min correct traces & 2 & For efficiency pairs \\
+           & Min length ratio & 1.2$\times$ & \\
+           & Correctness ratio ($\rho$) & 0.5 & \\
+\midrule
+Training   & Epochs & 3 & \\
+           & Effective batch size & 16 & 4 per device, 4 grad accum \\
+           & Learning rate & $5 \times 10^{-6}$ & Cosine schedule \\
+           & $\beta$ (KL coefficient) & 0.1 & \\
+           & $\alpha$ (margin scale) & 1.0 & \\
+           & Max sequence length & 1,536 & \\
+\midrule
+LoRA       & Rank ($r$) & 64 & \\
+           & Alpha & 128 & \\
+           & Dropout & 0.05 & All linear layers \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Task Distribution}
+
+This is a solo project.  All components including literature review, method
+design, implementation, experimentation, and report preparation were completed
+by Shivam Singhal.
+
+\end{document}

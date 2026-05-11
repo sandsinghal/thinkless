@@ -1,0 +1,40 @@
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{neurips_2024}[2024/01/01 NeurIPS 2024 compatible style]
+
+\DeclareOption{preprint}{}
+\DeclareOption{final}{}
+\DeclareOption{nonatbib}{}
+\ProcessOptions\relax
+
+\RequirePackage[text={6.5in,9in},centering]{geometry}
+\RequirePackage{natbib}
+\RequirePackage{times}
+
+% Spacing
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0pt}
+\renewcommand{\baselinestretch}{1.0}
+
+% Title formatting
+\renewcommand\maketitle{%
+  \begin{center}
+    {\LARGE\bfseries\@title\par}
+    \vskip 0.5em
+    {\large\@author\par}
+    \vskip 1em
+  \end{center}
+}
+
+% Section formatting - compact
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-2.5ex \@plus -1ex \@minus -.2ex}%
+  {1.5ex \@plus .2ex}%
+  {\normalfont\large\bfseries}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-2ex \@plus -0.5ex \@minus -.2ex}%
+  {1ex \@plus .2ex}%
+  {\normalfont\normalsize\bfseries}}
+\renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}%
+  {1ex \@plus 0.5ex \@minus .2ex}%
+  {-1em}%
+  {\normalfont\normalsize\bfseries}}

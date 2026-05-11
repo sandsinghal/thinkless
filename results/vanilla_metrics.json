@@ -1,0 +1,52 @@
+{
+  "gsm8k": {
+    "metrics": {
+      "accuracy": 0.5845337376800607,
+      "correct": 771,
+      "total": 1319,
+      "avg_tokens": 1652.6429112964368,
+      "median_tokens": 2048.0,
+      "std_tokens": 519.8052828495078,
+      "min_tokens": 190,
+      "max_tokens": 2048,
+      "total_tokens": 2179836,
+      "inference_time_seconds": 0
+    },
+    "difficulty_analysis": {
+      "easy": {
+        "count": 435,
+        "accuracy": 0.9241379310344827,
+        "avg_tokens": 955.6505747126437,
+        "median_tokens": 964.0
+      },
+      "medium": {
+        "count": 884,
+        "accuracy": 0.417420814479638,
+        "avg_tokens": 1995.6199095022625,
+        "median_tokens": 2048.0
+      }
+    }
+  },
+  "math": {
+    "metrics": {
+      "accuracy": 0.325,
+      "correct": 1625,
+      "total": 5000,
+      "avg_tokens": 1871.347,
+      "median_tokens": 2048.0,
+      "std_tokens": 373.0866229054588,
+      "min_tokens": 164,
+      "max_tokens": 2048,
+      "total_tokens": 9356735,
+      "inference_time_seconds": 0
+    },
+    "difficulty_analysis": {
+      "easy": {
+        "count": 5000,
+        "accuracy": 0.325,
+        "avg_tokens": 1871.347,
+        "median_tokens": 2048.0
+      }
+    }
+  }
+}

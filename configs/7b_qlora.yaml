@@ -1,0 +1,74 @@
+# ============================================================
+#  ThinkLess: 7B QLoRA Configuration (scaling experiment)
+# ============================================================
+
+# --- Model ---
+model:
+  name: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+  torch_dtype: "bfloat16"
+  attn_implementation: "flash_attention_2"
+  load_in_4bit: true
+  bnb_4bit_compute_dtype: "bfloat16"
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+
+# --- LoRA ---
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  task_type: "CAUSAL_LM"
+
+# --- Data Generation (Stage 1a) ---
+generation:
+  datasets: ["gsm8k", "math"]
+  num_samples_per_problem: 16
+  temperature: 0.7
+  top_p: 0.95
+  max_new_tokens: 2048
+  batch_size: 2                    # smaller for 7B on 40GB
+  seed: 42
+
+# --- Pair Construction (Stage 1b) ---
+pairs:
+  min_correct_traces: 2
+  min_length_ratio: 1.2
+  correctness_to_efficiency_ratio: 0.5
+  max_pairs_per_problem: 3
+
+# --- DPO Training (Stage 2) ---
+training:
+  num_epochs: 2
+  per_device_batch_size: 2
+  gradient_accumulation_steps: 8   # effective batch size = 16
+  learning_rate: 3.0e-6
+  warmup_ratio: 0.1
+  max_length: 2048
+  max_prompt_length: 512
+  beta: 0.1
+  alpha: 1.0
+  margin_type: "linear"
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  gradient_checkpointing: true
+  bf16: true
+  seed: 42
+  output_dir: "./outputs/thinkless_7b"
+  logging_steps: 10
+  save_steps: 500
+  eval_steps: 250
+
+# --- Evaluation (Stage 3) ---
+evaluation:
+  datasets: ["gsm8k", "math"]
+  temperature: 0.0
+  max_new_tokens: 2048
+  batch_size: 4
+  num_samples: 1
+
+# --- Wandb ---
+wandb:
+  project: "thinkless"
+  entity: null
+  run_name: null
